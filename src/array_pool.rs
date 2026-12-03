@@ -48,53 +48,209 @@ use std::mem::{ManuallyDrop, offset_of};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{NonNull, drop_in_place};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, fence};
 use std::thread::sleep;
 use std::time::Duration;
 
 use crate::cache_padded::Pad;
 use crate::inc_guard::atomic::AtomicIncrementGuard;
+use crate::page_size::page_size;
 use crate::spin::Sleeplock;
 
+const SEG_PARTITIONS: usize = 4;
+const DEFAULT_MIN_SEG_BYTES: usize = 16 * 1024;
+
+/// Sharing policy for `ArrayPool`.
+/// The default policy is `Unique` and provides the most compact slot layout. `Orc` pointers may not
+/// be cloned in this configuration, but allows it to implement `DerefMut`.
+///
+/// `Shared` allows `Orc` to be cloned but prevents `DerefMut` from being implemented directly.
+/// It works similar to the standard `Arc` in this mode, and provides many of the same methods.
+pub trait Policy {
+    type Counter;
+
+    /// Returns a new counter associated with no owner.
+    fn new() -> Self::Counter;
+
+    /// Returns a new counter associated with exactly one owner.
+    fn new_acquired() -> Self::Counter;
+
+    /// Acquire a reference to the slot.
+    fn acquire_ref(c: &Self::Counter);
+
+    /// Release a reference to the slot. Returns true if this was the last reference.
+    fn release_ref(c: &Self::Counter) -> bool;
+}
+
+pub struct Unique;
+
+impl Policy for Unique {
+    type Counter = ();
+
+    #[inline(always)]
+    fn new() -> Self::Counter {
+        ()
+    }
+
+    #[inline(always)]
+    fn new_acquired() -> Self::Counter {
+        ()
+    }
+
+    #[inline(always)]
+    fn acquire_ref(c: &Self::Counter) {
+        unreachable!("Orc cannot be cloned from Unique pool");
+    }
+
+    #[inline(always)]
+    fn release_ref(c: &Self::Counter) -> bool {
+        // It is always ready to deinit because it has a single owner.
+        true
+    }
+}
+
+pub struct Shared;
+
+impl Policy for Shared {
+    type Counter = AtomicU32;
+
+    #[inline(always)]
+    fn new() -> Self::Counter {
+        AtomicU32::new(0)
+    }
+
+    #[inline(always)]
+    fn new_acquired() -> Self::Counter {
+        AtomicU32::new(1)
+    }
+
+    #[inline(always)]
+    fn acquire_ref(c: &Self::Counter) {
+        let old_size = c.fetch_add(1, Relaxed);
+        debug_assert!(old_size < u32::MAX / 2, "Orc reference count overflow");
+    }
+
+    #[inline(always)]
+    fn release_ref(c: &Self::Counter) -> bool {
+        if c.fetch_sub(1, Release) != 1 {
+            return false;
+        }
+        fence(Acquire);
+        true
+    }
+}
+
+pub type SharedArrayPool<T> = ArrayPool<T, Shared>;
+
 /// A concurrent memory pool for fixed-size objects.
-pub struct ArrayPool<T, const CAP: usize> {
+pub struct ArrayPool<T, P: Policy = Unique> {
     /// Inner pool data. Segments allocated by the pool will update some pool-wide shared data, so
     /// they need to store pointers. This is a stable address for that data.
-    inner: NonNull<PoolInner<T>>,
+    inner: NonNull<PoolInner<T, P>>,
     /// No segments will maintain pointers to this field, it is only used by the pool itself.
     /// Contains the number of slots currently being allocated.
     grow_lock: Sleeplock<usize>,
+    /// Segment layout cached from `segment_layout`.
+    seg_layout: Layout,
+    /// Segment capacity, meaning number of allocatable slots.
+    /// Cached from `segment_layout`.
+    seg_cap: usize,
 }
 
-unsafe impl<T, const CAP: usize> Send for ArrayPool<T, CAP> {}
-unsafe impl<T, const CAP: usize> Sync for ArrayPool<T, CAP> {}
+unsafe impl<T, P: Policy> Send for ArrayPool<T, P> {}
+unsafe impl<T, P: Policy> Sync for ArrayPool<T, P> {}
 
-impl<T, const CAP: usize> ArrayPool<T, CAP> {
-    /// Returns a new `ArrayPool` with `min` segments allocated and ready to use.
-    /// Total available items are `CAP * min`.
-    pub fn new(min: u32) -> Self {
-        let min = min.max(1);
-        const { Self::asserts() };
+pub struct ArrayPoolOpts {
+    /// Minimum segments to keep in circulation.
+    pub min_segments: u32,
+    /// Minimum bytes per segment allocation. (default: 16KiB)
+    /// The pool will scale this value up to ensure at least two items are allocated per segment.
+    ///
+    /// May be useful to get larger segments per allocation when `T` itself is very large, or the
+    /// pool will experience bursty allocation patterns.
+    pub min_segment_bytes: usize,
+}
 
-        let segment_size = size_of::<Segment<T, CAP>>();
-        let inner_size = size_of::<PoolInner<T>>();
-        let segment_bytes = segment_size.saturating_mul(min as usize);
+impl Default for ArrayPoolOpts {
+    fn default() -> Self {
+        Self { min_segments: 1, min_segment_bytes: DEFAULT_MIN_SEG_BYTES }
+    }
+}
+
+/// Aligns `v` up to the next multiple of `align`.
+/// Asserts `align` is a power of two.
+const fn align_up(v: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    (v + mask) & !mask
+}
+
+/// Returns page-aligned `Layout` for pool segments containing `SegmentHeader` and at least two
+/// slots. The second return value `usize` is the segment slot capacity.
+///
+/// Also performs some checks:
+///
+/// Asserts:
+///     1. `page_size` must be > 0, and also be a power of two.
+///     2. No padding between segment header and slots.
+fn segment_layout<T, P: Policy>(min_seg_bytes: usize, page_size: usize) -> (Layout, usize) {
+    assert!(page_size > 0, "ArrayPool expects non-zero system page size");
+    assert!(page_size.is_power_of_two(), "ArrayPool expects power of two system page size");
+
+    // ArrayPool wants at least two (usually more) slots per segment.
+    let header_layout = Layout::new::<Segment<T, P>>();
+    let slot_size = size_of::<UnsafeCell<Slot<T, P>>>();
+    let min_slot_layout =
+        Layout::array::<UnsafeCell<Slot<T, P>>>(2).expect("ArrayPool slot layout overflow");
+    let (seg_layout, slots_offset) =
+        header_layout.extend(min_slot_layout).expect("ArrayPool segment layout overflow");
+
+    #[rustfmt::skip]
+    debug_assert_eq!(slots_offset, size_of::<Segment<T, P>>(), "ArrayPool expects zero padding between header and slots");
+
+    // Segment size should be within a minimum/maximum size.
+    let target_bytes = min_seg_bytes.max(seg_layout.size());
+    let page_aligned_seg_bytes = align_up(target_bytes, page_size);
+
+    let layout = Layout::from_size_align(page_aligned_seg_bytes, seg_layout.align())
+        .expect("ArrayPool calculated invalid segment layout");
+
+    // Truncates toward zero, so this may leave some wasted trailing bytes, but is safe.
+    let cap = (layout.size() - size_of::<Segment<T, P>>()) / slot_size;
+
+    (layout, cap)
+}
+
+impl<T, P: Policy> ArrayPool<T, P> {
+    /// Returns a new `ArrayPool`.
+    pub fn new(opts: ArrayPoolOpts) -> Self {
+        let min = opts.min_segments.max(1);
+
+        let page_size = page_size();
+        let (seg_layout, seg_cap) = segment_layout::<T, P>(opts.min_segment_bytes, page_size);
+
+        let inner_layout = Layout::new::<PoolInner<T, P>>();
+        let inner_size = size_of::<PoolInner<T, P>>();
+        let segment_bytes = seg_layout.size().saturating_mul(min as usize);
         let allocated_bytes = AtomicUsize::new(segment_bytes.saturating_add(inner_size));
 
-        let layout = Layout::new::<PoolInner<T>>();
+        debug_assert!(size_of::<PoolInner<T, P>>() > 0, "PoolInner must not be a ZST");
 
-        // SAFETY: Layout of `PoolInner` has non-zero size.
-        let inner_ptr: *mut PoolInner<T> = unsafe { alloc(layout).cast() };
+        // SAFETY: Layout of `PoolInner` has non-zero size. ^^
+        let inner_ptr: *mut PoolInner<T, P> = unsafe { alloc(inner_layout).cast() };
         if inner_ptr.is_null() {
-            handle_alloc_error(layout);
+            handle_alloc_error(inner_layout);
         }
 
         // SAFETY: `inner_ptr` is non-null and valid to dereference.
         // Initializing the lists here is fine because it is heap allocated and will not move again.
         unsafe {
-            (*inner_ptr).stats = Pad::new(PoolStats::new());
-            (*inner_ptr).stats.value.allocated_bytes.value = allocated_bytes;
+            (*inner_ptr).in_flight_allocs = Default::default();
+            (*inner_ptr).allocated_bytes = allocated_bytes;
+            (*inner_ptr).in_flight_deallocs = Pad::new(Default::default());
             (*inner_ptr).lists = Sleeplock::new(Lists::uninit(min));
+            (*inner_ptr).seg_layout = seg_layout;
+            (*inner_ptr).seg_cap = seg_cap;
 
             // `inner_ptr` points to heap memory, and both `stats` and `lists` are initialized,
             // now `init` the links.
@@ -103,36 +259,31 @@ impl<T, const CAP: usize> ArrayPool<T, CAP> {
 
             let inner_nn = NonNull::new_unchecked(inner_ptr);
             for _ in 0..min {
-                let seg: NonNull<Segment<T, CAP>> = Segment::new_on_heap(inner_nn);
+                let seg: NonNull<Segment<T, P>> =
+                    Segment::new_on_heap(inner_nn, seg_cap, seg_layout);
                 Lists::push_to_partial_head(lists, seg.cast());
             }
 
             let grow_lock = Sleeplock::new(0);
-            Self { inner: inner_nn, grow_lock }
+            Self { inner: inner_nn, grow_lock, seg_layout, seg_cap }
         }
     }
 
-    /// Asserts:
-    ///     1. no padding between `header` and `slots`,
-    ///     2. `CAP` must be >= 2. Really CAP should be much larger for this memory pool to be
-    ///        useful, but at least two or the segment lifecycle will break.
-    ///     3. Layout of `PoolInner` must not be zero-sized, because it will be allocated.
-    #[rustfmt::skip]
-    const fn asserts() {
-        let offset = offset_of!(Segment<T, CAP>, slots);
-        let header_size = size_of::<SegmentHeader<T>>();
+    /// Returns the pool segment layout.
+    pub fn layout(&self) -> Layout {
+        self.seg_layout
+    }
 
-        assert!(offset == header_size, "Invalid segment header layout");
-        assert!(CAP >= 2, "Pool cap must be >= 2");
-
-        assert!(size_of::<PoolInner<T>>() > 0, "PoolInner must not be a ZST");
+    /// Returns the number of allocatable slots per segment.
+    pub fn cap(&self) -> usize {
+        self.seg_cap
     }
 
     /// Allocates `value` in the pool and returns an `Orc` pointer to access it.
-    pub fn alloc<'pool>(&'pool self, value: T) -> Orc<'pool, T> {
+    pub fn alloc<'pool>(&'pool self, value: T) -> Orc<'pool, T, P> {
         // SAFETY: `inner` is valid to dereference.
         // It is not deallocated until the pool is dropped.
-        let _alloc_sig_guard = unsafe { (*self.inner.as_ptr()).stats.value.is_allocating() };
+        let _alloc_sig_guard = unsafe { (*self.inner.as_ptr()).is_allocating() };
 
         'retry: loop {
             let acquired = unsafe { (*self.inner.as_ptr()).lists.lock().acquire_partial() };
@@ -152,8 +303,8 @@ impl<T, const CAP: usize> ArrayPool<T, CAP> {
             // SAFETY: `header` is valid to dereference.
             // Segments are not deallocated until they hit the frozen list, or the pool drops.
             // Now lock_reserve can safely acquire the lists lock when needed without deadlocking.
-            unsafe { SegmentHeader::lock_reserve(header) };
-            let slot = Segment::<T, CAP>::alloc_reserved(header.cast(), value);
+            unsafe { Segment::lock_reserve(header) };
+            let slot = Segment::<T, P>::alloc_reserved(header.cast(), value);
             return Orc::new(slot);
         }
     }
@@ -169,11 +320,11 @@ impl<T, const CAP: usize> ArrayPool<T, CAP> {
         // SAFETY: `inner` is valid to dereference.
         // The memory is not deallocated until the pool is dropped.
         unsafe {
-            let lists_ptr = &raw const (*self.inner.as_ptr()).lists;
-            let stats_ptr = &raw const (*self.inner.as_ptr()).stats;
+            let inner_ptr = self.inner.as_ptr();
+            let lists_ptr = &raw const (*inner_ptr).lists;
 
-            let deallocs = (*stats_ptr).value.in_flight_deallocs.value.load(Relaxed);
-            let allocs = (*stats_ptr).value.in_flight_allocs.value.load(Relaxed);
+            let deallocs = (*inner_ptr).in_flight_deallocs.value.load(Relaxed);
+            let allocs = (*inner_ptr).in_flight_allocs.load(Relaxed);
             if deallocs >= (allocs + *grow_lock) {
                 // Avoid allocating when deallocators/inbound memory can handle it.
                 snooze();
@@ -181,15 +332,11 @@ impl<T, const CAP: usize> ArrayPool<T, CAP> {
             }
 
             // Mark the number of slots this thread will add.
-            *grow_lock += CAP;
+            *grow_lock += self.seg_cap;
             drop(grow_lock);
 
-            let seg = Segment::<T, CAP>::new_on_heap(self.inner);
-            (*stats_ptr)
-                .value
-                .allocated_bytes
-                .value
-                .fetch_add(size_of::<Segment<T, CAP>>(), Relaxed);
+            let seg = Segment::<T, P>::new_on_heap(self.inner, self.seg_cap, self.seg_layout);
+            (*inner_ptr).allocated_bytes.fetch_add((*inner_ptr).seg_layout.size(), Relaxed);
 
             let mut lists_lock = (*lists_ptr).lock();
             lists_lock.push_to_partial_head(seg.cast());
@@ -197,75 +344,92 @@ impl<T, const CAP: usize> ArrayPool<T, CAP> {
 
             // Now the new slots are in the pool, undo the mark.
             let mut grow_lock = self.grow_lock.lock();
-            *grow_lock -= CAP;
+            *grow_lock -= self.seg_cap;
             // Drop explicitly just in case more is added to this function.
             // It doesn't need to be locked anymore.
             drop(grow_lock);
         }
     }
-
-    pub fn trim(&self) {
-        // SAFETY: `inner` is valid to dereference.
-        // The memory is not deallocated until the pool is dropped.
-        unsafe {
-            let mut lists_lock = (*self.inner.as_ptr()).lists.lock();
-            if (*lists_lock).num_segments <= (*lists_lock).min_segments {
-                return;
-            }
-
-            let Some(frozen_ptr) = lists_lock.pop_frozen() else {
-                return;
-            };
-            drop(lists_lock);
-
-            // SAFETY: `frozen_ptr` was allocated using `alloc` with the same layout.
-            dealloc(frozen_ptr.as_ptr().cast(), Layout::new::<Segment<T, CAP>>());
-        }
-    }
 } // impl ArrayPool
 
-impl<T, const CAP: usize> Drop for ArrayPool<T, CAP> {
+impl<'pool, T: Default, P: Policy> ArrayPool<T, P> {
+    pub fn default(&'pool self) -> Orc<'pool, T, P> {
+        self.alloc(T::default())
+    }
+}
+
+/// Returns the number of items in `list`.
+fn count_list(list: NonNull<Link>) -> usize {
+    unsafe {
+        let mut count = 0;
+        let ptr = list.as_ptr();
+        let mut curr = *(*ptr).next.get();
+        while curr != list {
+            count += 1;
+            curr = *(*curr.as_ptr()).next.get();
+        }
+        count
+    }
+}
+
+/// Deallocate `list`.
+///
+/// # Safety
+///
+/// `list` must no longer be referenced and must have been allocated with `layout`.
+unsafe fn dealloc_list<T, P: Policy>(list: NonNull<Link>, layout: Layout) {
+    while let Some(node) = Link::pop_head(list) {
+        let seg = Segment::<T, P>::from_link(node);
+        unsafe { dealloc(seg.as_ptr().cast(), layout) };
+    }
+}
+
+impl<T, P: Policy> Drop for ArrayPool<T, P> {
     fn drop(&mut self) {
         let inner_ptr = self.inner.as_ptr();
-        // SAFETY: `inner_ptr` is valid to dereference. It gets deallocated at the end.
+        // SAFETY: `inner_ptr` is valid to dereference. It gets deallocated at the end of this fn.
         // The layouts used for deallocation are the same ones used in `alloc` calls.
         unsafe {
             let lists = (*inner_ptr).lists.get_mut();
-            let stats = &(*inner_ptr).stats;
+
+            let partial = count_list(lists.partial);
+            let full = count_list(lists.full);
+            let frozen = count_list(lists.frozen);
 
             #[rustfmt::skip]
-            debug_assert!(stats.value.in_flight_allocs.value.load(Relaxed) == 0 && stats.value.in_flight_deallocs.value.load(Relaxed) == 0, "In-flight operations must finish before pool dealloc");
-            #[rustfmt::skip]
-            debug_assert!(Link::is_empty(lists.partial) && Link::is_empty(lists.full), "All slots must be returned before pool dealloc");
+            debug_assert!(Link::is_empty(lists.full), "All slots must be returned before pool dealloc");
 
-            let seg_layout = Layout::new::<Segment<T, CAP>>();
-            while let Some(node) = Link::pop_head(lists.frozen) {
-                let header = SegmentHeader::<T>::from_link(node);
-                dealloc(header.as_ptr().cast(), seg_layout);
-            }
+            dealloc_list::<T, P>(lists.frozen, self.seg_layout);
+            dealloc_list::<T, P>(lists.partial, self.seg_layout);
 
             let link_layout = Layout::new::<Link>();
             dealloc(lists.partial.as_ptr().cast(), link_layout);
             dealloc(lists.full.as_ptr().cast(), link_layout);
             dealloc(lists.frozen.as_ptr().cast(), link_layout);
-            dealloc(inner_ptr.cast(), Layout::new::<PoolInner<T>>());
+
+            dealloc(inner_ptr.cast(), Layout::new::<PoolInner<T, P>>());
         }
     }
 }
 
+pub type SharedOrc<'pool, T> = Orc<'pool, T, Shared>;
+
 /// A thread-safe reference-counting pointer.
-pub struct Orc<'pool, T> {
-    slot: NonNull<Slot<T>>,
+pub struct Orc<'pool, T, P: Policy = Unique> {
+    slot: NonNull<Slot<T, P>>,
     _pd: PhantomData<&'pool ()>,
 }
 
-impl<'pool, T> Orc<'pool, T> {
+unsafe impl<'pool, T, P: Policy> Send for Orc<'pool, T, P> {}
+unsafe impl<'pool, T, P: Policy> Sync for Orc<'pool, T, P> {}
+
+impl<'pool, T, P: Policy> Orc<'pool, T, P> {
     /// Returns a new `Orc` pointer.
     ///
     /// # Safety
     ///
     /// `slot` must be a a valid pointer to allocated memory.
-    fn new(slot: NonNull<Slot<T>>) -> Self {
+    fn new(slot: NonNull<Slot<T, P>>) -> Self {
         Orc { slot, _pd: PhantomData }
     }
 
@@ -282,9 +446,15 @@ impl<'pool, T> Orc<'pool, T> {
             drop_in_place(data as *mut T);
         }
     }
+
+    /// Returns a reference to the inner data.
+    #[inline]
+    pub fn as_ref(&self) -> &T {
+        unsafe { &(*self.slot.as_ptr()).payload.data }
+    }
 }
 
-impl<'pool, T> Deref for Orc<'pool, T> {
+impl<'pool, T, P: Policy> Deref for Orc<'pool, T, P> {
     type Target = T;
 
     #[inline]
@@ -293,28 +463,68 @@ impl<'pool, T> Deref for Orc<'pool, T> {
     }
 }
 
-impl<'pool, T> DerefMut for Orc<'pool, T> {
+// TODO: Maybe check methods on standard Arc and add some, like the get_mut that returns Option.
+
+// Only for `Unique` pools.
+impl<'pool, T> DerefMut for Orc<'pool, T, Unique> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         unsafe { &mut (*self.slot.as_ptr()).payload.data }
     }
 }
 
-impl<'pool, T> Drop for Orc<'pool, T> {
+// Only for `Shared` pools.
+impl<'pool, T> Clone for Orc<'pool, T, Shared> {
+    #[inline]
+    fn clone(&self) -> Self {
+        unsafe {
+            Shared::acquire_ref(&(*self.slot.as_ptr()).rc);
+        }
+        Self { slot: self.slot, _pd: PhantomData }
+    }
+}
+
+impl<'pool, T, P: Policy> Drop for Orc<'pool, T, P> {
+    #[inline]
     fn drop(&mut self) {
         unsafe {
-            let header = (*self.slot.as_ptr()).header;
-            self.drop_user_data();
-            SegmentHeader::<T>::lock_dealloc_slot(header, self.slot);
+            let slot_ptr = self.slot.as_ptr();
+            // Depending on P (share policy), this either returns true immediately, or releases a
+            // slot reference and returns true if `rc == 1`.
+            if P::release_ref(&(*slot_ptr).rc) {
+                let header = (*slot_ptr).header;
+                self.drop_user_data();
+                Segment::<T, P>::lock_dealloc_slot(header, self.slot);
+            }
         }
     }
 }
 
 /// Shared pool data.
 #[repr(C)]
-struct PoolInner<T> {
-    lists: Sleeplock<Lists<T>>,
-    stats: Pad<PoolStats>,
+struct PoolInner<T, P: Policy> {
+    lists: Sleeplock<Lists<T, P>>,
+    seg_layout: Layout,
+    seg_cap: usize,
+    /// Number of allocation operations in progress.
+    in_flight_allocs: AtomicUsize,
+    /// Total heap byte size of **all** pool allocations. Includes segment memory and any internal
+    /// structures such as `PoolInner`.
+    allocated_bytes: AtomicUsize,
+    /// Number of deallocation operations in progress.
+    in_flight_deallocs: Pad<AtomicUsize>,
+}
+
+impl<T, P: Policy> PoolInner<T, P> {
+    /// Increments the allocating counter and returns a guard to decrement it on drop.
+    fn is_allocating<'a>(&'a self) -> AtomicIncrementGuard<'a> {
+        AtomicIncrementGuard::new(&self.in_flight_allocs)
+    }
+
+    /// Increments the deallocating counter and returns a guard to decrement it on drop.
+    fn is_deallocating<'a>(&'a self) -> AtomicIncrementGuard<'a> {
+        AtomicIncrementGuard::new(&self.in_flight_deallocs.value)
+    }
 }
 
 /// Manages the intrusive linked lists of segments that form the pool. Lists are circular and
@@ -322,7 +532,7 @@ struct PoolInner<T> {
 /// When a list is empty, the dummy `prev` and `next` point to itself. When it has exactly one item,
 /// they point to that one item, and the `prev` and `next` of that one item point back to the dummy.
 /// Otherwise, `next` points to the head of the list and `prev` to the tail.
-struct Lists<T> {
+struct Lists<T, P: Policy> {
     partial: NonNull<Link>,
     full: NonNull<Link>,
     frozen: NonNull<Link>,
@@ -330,13 +540,13 @@ struct Lists<T> {
     num_segments: u32,
     /// Minimum segments to keep allocated.
     min_segments: u32,
-    _pd: PhantomData<T>,
+    _pd: PhantomData<(T, P)>,
 }
 
 /// The list is blocked by a frozen segment.
 struct Blocked;
 
-impl<T> Lists<T> {
+impl<T, P: Policy> Lists<T, P> {
     /// Returns a new uninitialized `Lists` that must be initialized before use.
     fn uninit(min: u32) -> Self {
         unsafe {
@@ -378,18 +588,20 @@ impl<T> Lists<T> {
     // Returns an acquired reference to a partially filled segment, or None when no segments are
     // available for allocation. Returns an error if the list is blocked.
     #[inline]
-    fn acquire_partial(&mut self) -> Result<Option<NonNull<SegmentHeader<T>>>, Blocked> {
+    fn acquire_partial(&mut self) -> Result<Option<NonNull<Segment<T, P>>>, Blocked> {
         if let Some(header) = self.partial_head() {
             let ptr = header.as_ptr();
             // SAFETY: `header_ptr` is valid to dereference.
             // Segment memory is not deallocated while the lock is held.
             unsafe {
-                let prev_rc = (*ptr).rc.value.fetch_add(1, Acquire);
-                if prev_rc < 0 || prev_rc as usize >= (*ptr).cap {
+                let inner_ptr = (*ptr).pool_inner.as_ptr();
+
+                let prev_rc = (*ptr).rc.fetch_add(1, Acquire);
+                if prev_rc < 0 || prev_rc as usize >= (*inner_ptr).seg_cap {
                     // The segment is frozen and the freezer is on the way to clear it,
                     // or the segment is over-acquired and won't be able to serve the request.
                     // The thread that takes the last slot will move it.
-                    (*ptr).rc.value.fetch_sub(1, Relaxed);
+                    (*ptr).rc.fetch_sub(1, Relaxed);
                     return Err(Blocked);
                 }
             }
@@ -400,7 +612,7 @@ impl<T> Lists<T> {
         if let Some(header) = self.pop_frozen_to_partial_head() {
             // SAFETY: `header` is valid to dereference.
             // Segment memory is not deallocated while the lock is held.
-            unsafe { (*header.as_ptr()).rc.value.store(1, Release) };
+            unsafe { (*header.as_ptr()).rc.store(1, Release) };
             return Ok(Some(header));
         }
 
@@ -410,14 +622,14 @@ impl<T> Lists<T> {
 
     /// Returns a pointer to the head of the partial list, or None when the list is empty.
     #[inline]
-    fn partial_head(&self) -> Option<NonNull<SegmentHeader<T>>> {
+    fn partial_head(&self) -> Option<NonNull<Segment<T, P>>> {
         // SAFETY: `self.partial.next` is inside an allocated `SegmentHeader`.
         unsafe {
             if Link::is_empty(self.partial) {
                 return None;
             }
             let partial = *(*self.partial.as_ptr()).next.get();
-            Some(SegmentHeader::from_link(partial))
+            Some(Segment::from_link(partial))
         }
     }
 
@@ -427,9 +639,9 @@ impl<T> Lists<T> {
     ///
     /// `header` must be valid to dereference.
     #[inline]
-    unsafe fn move_partial_to_full(&mut self, header: NonNull<SegmentHeader<T>>) {
+    unsafe fn move_partial_to_full(&mut self, header: NonNull<Segment<T, P>>) {
         unsafe {
-            let link = SegmentHeader::link_ptr(header);
+            let link = Segment::link_ptr(header);
             Link::move_head(self.full, link);
         }
     }
@@ -440,9 +652,9 @@ impl<T> Lists<T> {
     ///
     /// `header` must be valid to dereference.
     #[inline]
-    unsafe fn move_partial_to_frozen(&mut self, header: NonNull<SegmentHeader<T>>) {
+    unsafe fn move_partial_to_frozen(&mut self, header: NonNull<Segment<T, P>>) {
         unsafe {
-            let link = SegmentHeader::link_ptr(header);
+            let link = Segment::link_ptr(header);
             Link::move_head(self.frozen, link);
         }
     }
@@ -453,20 +665,20 @@ impl<T> Lists<T> {
     ///
     /// `header` must be valid to dereference.
     #[inline]
-    unsafe fn move_full_to_partial_tail(&mut self, header: NonNull<SegmentHeader<T>>) {
+    unsafe fn move_full_to_partial_tail(&mut self, header: NonNull<Segment<T, P>>) {
         unsafe {
-            let link = SegmentHeader::link_ptr(header);
+            let link = Segment::link_ptr(header);
             Link::move_tail(self.partial, link);
         }
     }
 
     /// Pops a segment off the frozen list head and decrements segment count.
     #[inline]
-    fn pop_frozen(&mut self) -> Option<NonNull<SegmentHeader<T>>> {
+    fn pop_frozen(&mut self) -> Option<NonNull<Segment<T, P>>> {
         // SAFETY: `first_frozen_link` is inside an allocated `SegmentHeader`.
         let header = unsafe {
             let first_frozen_link = Link::pop_head(self.frozen)?; // Empty list, early return.
-            SegmentHeader::from_link(first_frozen_link)
+            Segment::from_link(first_frozen_link)
         };
         self.num_segments = self.num_segments.saturating_sub(1);
         Some(header)
@@ -474,7 +686,7 @@ impl<T> Lists<T> {
 
     /// Pops a segment off the frozen list and resets it before attaching it to the partial list head.
     #[inline]
-    fn pop_frozen_to_partial_head(&mut self) -> Option<NonNull<SegmentHeader<T>>> {
+    fn pop_frozen_to_partial_head(&mut self) -> Option<NonNull<Segment<T, P>>> {
         unsafe {
             if Link::is_empty(self.frozen) {
                 return None;
@@ -483,8 +695,8 @@ impl<T> Lists<T> {
             let first_frozen_link = *(*self.frozen.as_ptr()).next.get();
 
             // Segments on partial **must** be ready to use, so reset it.
-            let header = SegmentHeader::from_link(first_frozen_link);
-            SegmentHeader::reset(header);
+            let header = Segment::from_link(first_frozen_link);
+            Segment::reset(header);
 
             // Attach it.
             Link::move_head(self.partial, first_frozen_link);
@@ -498,9 +710,9 @@ impl<T> Lists<T> {
     ///
     /// `header` must be valid to dereference.
     #[inline]
-    unsafe fn push_to_partial_head(&mut self, header: NonNull<SegmentHeader<T>>) {
+    unsafe fn push_to_partial_head(&mut self, header: NonNull<Segment<T, P>>) {
         unsafe {
-            let link = SegmentHeader::link_ptr(header);
+            let link = Segment::link_ptr(header);
             Link::push_head(self.partial, link);
         }
         self.num_segments = self.num_segments.saturating_add(1);
@@ -656,47 +868,7 @@ impl Link {
     }
 } // impl Links
 
-/// Header memory region for `Segment`.
-/// Contains the state needed to manage an array of allocatable slots.
-#[rustfmt::skip]
-struct SegmentHeader<T> {
-    /// Reference count tracking the number of threads holding pointers to this segment.
-    rc: Pad<AtomicI32>,
-    /// Index tracking the bump-allocation boundary. Used during initial "fast" phase of slot
-    /// allocation. When exhausted, allocations come from `partition_head`.
-    bump_index: Pad<AtomicU64>,
-    /// Bitmap state for `partitions`. The `partitions.len()` least significant bits are used to
-    /// track availability of the partitions. Bits read 0 when they are empty. Readable lock-free.
-    partitions_bm: Pad<AtomicU32>,
-
-    /*** Read ***/
-
-    /// Shared pool data.
-    pool_inner: NonNull<PoolInner<T>>,
-    /// Equal to the associated `Segment::CAP` of the segment this header is paired with. Stored
-    /// here as a field to avoid making the header generic over `CAP`. This means `Orc` can also
-    /// avoid being generic over `CAP`, which is nice because the user doesn't care about segment
-    /// capacity when they are just trying to use their `T`.
-    cap: usize,
-
-    /************/
-
-    /// Primary partition for allocators.
-    partition_head: Pad<Sleeplock<Option<NonNull<Slot<T>>>>>,
-    /// Sharded partitions for deallocators. Reserved slots are returned to partitions here, and
-    /// allocating threads lock a partition (using `partitions_bm` as a hint) to steal the list back
-    /// to `partition_head` as needed.
-    partitions: [Pad<Sleeplock<Option<NonNull<Slot<T>>>>>; 4],
-
-    /// Number of slots reserved for allocation. It must be incremented on allocation and
-    /// decremented *after* a slot is linked back to a partition.
-    /// When the segment is full `(reserved == cap)` it must be moved from partial to full.
-    reserved: Sleeplock<usize>,
-    // Intrusive links to other segments. Accessed by the holder of the pool lists lock.
-    list_link: Link,
-}
-
-// ***
+// >>>
 
 // These are originally from the Linux kernel, but have been modified.
 // https://rust.docs.kernel.org/src/kernel/lib.rs.html#220-228
@@ -716,24 +888,195 @@ macro_rules! container_of {
     }}
 }
 
-// ***
+// <<<
 
-impl<T> SegmentHeader<T> {
+/// Individual allocatable memory area for `ArrayPool`.
+/// This type is what gets heap allocated during normal runtime operation of the pool.
+/// It is usually allocated as page-sized, or some multiple of the system page size,
+/// with the data region (slots) trailing the struct.
+#[rustfmt::skip]
+#[repr(C)]
+struct Segment<T, P: Policy> {
+    /// Reference count tracking the number of threads holding pointers to this segment.
+    rc: AtomicI32,
+    /// Index tracking the bump-allocation boundary. Used during initial "fast" phase of slot
+    /// allocation. When exhausted, allocations come from `partition_head`.
+    bump_index: AtomicU64,
+    /// Bitmap state for `partitions`. The `partitions.len()` least significant bits are used to
+    /// track availability of the partitions. Bits are zero when the partition is empty.
+    /// Readable lock-free.
+    partitions_bm: AtomicU32,
+    /// Primary partition for allocators.
+    partition_head: Sleeplock<Option<NonNull<Slot<T, P>>>>,
+    /// Sharded partitions for deallocators. Reserved slots are returned to partitions here, and
+    /// allocating threads lock a partition (using `partitions_bm` as a hint) to steal the list back
+    /// to `partition_head` as needed.
+    partitions: [Sleeplock<Option<NonNull<Slot<T, P>>>>; SEG_PARTITIONS],
+    /// Number of slots reserved for allocation. It must be incremented on allocation and
+    /// decremented *after* a slot is linked back to a partition.
+    /// When the segment is full `(reserved == cap)` it must be moved from partial to full.
+    reserved: Sleeplock<usize>,
+    // Intrusive links to other segments. Accessed by the holder of the pool lists lock.
+    link: Link,
+    /// Shared pool data.
+    pool_inner: NonNull<PoolInner<T, P>>,
+}
+
+impl<T, P: Policy> Segment<T, P> {
     /// Frozen segment sentinel value.
     const FROZEN: i32 = i32::MIN;
 
-    /// Returns a new `SegmentHeader`.
-    fn new(inner: NonNull<PoolInner<T>>, cap: usize) -> Self {
-        SegmentHeader {
-            partition_head: Pad::new(Sleeplock::new(None)),
-            partitions: array::from_fn(|_| Pad::new(Sleeplock::new(None))),
-            pool_inner: inner,
-            cap,
-            rc: Pad::new(0.into()),
-            bump_index: Pad::new(0.into()),
-            reserved: Sleeplock::new(0),
-            list_link: Link::uninit(),
-            partitions_bm: Pad::new(0.into()),
+    /// Returns a pointer to the slot at `index`.
+    /// Asserts `index` < segment cap.
+    ///
+    /// # Safety
+    ///
+    /// `seg` must be valid to dereference.
+    #[inline]
+    unsafe fn slot_ptr(seg: NonNull<Self>, index: usize) -> *mut UnsafeCell<Slot<T, P>> {
+        let ptr = seg.as_ptr();
+        // SAFETY: `ptr` points to `Segment` followed by `cap` slots.
+        unsafe {
+            let inner_ptr = (*ptr).pool_inner.as_ptr();
+            debug_assert!(index < (*inner_ptr).seg_cap, "slot index out of bounds");
+            let base = ptr.cast::<u8>();
+            let first_slot_ptr = base.add(size_of::<Self>()).cast::<UnsafeCell<Slot<T, P>>>();
+            first_slot_ptr.add(index)
+        }
+    }
+
+    /// Allocates a new segment on the heap. Header fields are initialized and each slot has a valid
+    /// header pointer. The slot payloads are None and must be set on allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the global allocator fails to allocate memory.
+    ///
+    /// # Safety
+    ///
+    /// `inner` must be valid to dereference. `layout` must be large enough to hold `Self` and `cap`
+    /// number of slots after it. The values can be safely acquired from fn `segment_layout`.
+    unsafe fn new_on_heap(
+        inner: NonNull<PoolInner<T, P>>,
+        cap: usize,
+        layout: Layout,
+    ) -> NonNull<Self> {
+        // SAFETY: This block allocates some memory and initializes it.
+        // Remaining unsafety comes from pointer dereferences, but since this block allocates the
+        // memory and checks it, it should be safe.
+        unsafe {
+            let seg_ptr: *mut Segment<T, P> = alloc(layout).cast();
+            if seg_ptr.is_null() {
+                handle_alloc_error(layout);
+            }
+
+            seg_ptr.write(Segment {
+                partition_head: Sleeplock::new(None),
+                partitions: array::from_fn(|_| Sleeplock::new(None)),
+                pool_inner: inner,
+                rc: 0.into(),
+                bump_index: 0.into(),
+                reserved: Sleeplock::new(0),
+                link: Link::uninit(),
+                partitions_bm: 0.into(),
+            });
+
+            let seg_nn = NonNull::new_unchecked(seg_ptr);
+
+            for i in 0..cap {
+                let slot_cell_ptr = Self::slot_ptr(seg_nn, i);
+                let slot_ptr: *mut Slot<T, P> = (*slot_cell_ptr).get();
+
+                (&raw mut (*slot_ptr).header).write(seg_nn);
+                (&raw mut (*slot_ptr).payload.next).write(None);
+                (&raw mut (*slot_ptr).rc).write(P::new());
+            }
+
+            seg_nn
+        }
+    }
+
+    /// Allocates a reserved slot from the segment.
+    ///
+    /// # Safety
+    ///
+    /// `seg` must be valid to dereference.
+    #[inline]
+    fn alloc_reserved(seg: NonNull<Self>, value: T) -> NonNull<Slot<T, P>> {
+        let seg_ptr = seg.as_ptr();
+        // SAFETY: `seg_ptr` is valid to dereference.
+        // Segment memory is never deallocated while threads hold acquired references.
+        unsafe {
+            debug_assert!((*seg_ptr).rc.load(Acquire) > 0);
+
+            // This
+            let bump_index = (*seg_ptr).bump_index.fetch_add(1, Acquire);
+            debug_assert_ne!(bump_index, u64::MAX);
+
+            let inner_ptr = (*seg_ptr).pool_inner.as_ptr();
+            let slot = if bump_index < ((*inner_ptr).seg_cap as u64) {
+                let slot_cell_ptr = Self::slot_ptr(seg, bump_index as usize);
+                let slot_ptr = (*slot_cell_ptr).get();
+
+                debug_assert!(!slot_ptr.is_null());
+                // It is okay to make a `NonNull` here because the pointer is definitely non-null,
+                // see safety comment above.
+                NonNull::new_unchecked(slot_ptr)
+            } else {
+                Self::alloc_reserved_from_partition(seg)
+            };
+            let slot_ptr = slot.as_ptr();
+
+            // Depending on P (share policy), this is either a no-op or acquires the first slot reference.
+            (*slot_ptr).rc = P::new_acquired();
+            (*slot_ptr).payload.data = ManuallyDrop::new(value);
+            slot
+        }
+    }
+
+    /// Allocates a reserved slot from segment partitions.
+    ///
+    /// # Safety
+    ///
+    /// `seg` must be valid to dereference.
+    #[inline]
+    unsafe fn alloc_reserved_from_partition(seg: NonNull<Self>) -> NonNull<Slot<T, P>> {
+        let ptr = seg.as_ptr();
+        // SAFETY: `seg_ptr` is a valid pointer to allocated and initialized memory.
+        // Segment memory is never deallocated while threads hold acquired references.
+        unsafe {
+            let mut partition_head_lock = {
+                let mut partition_head_lock = (*ptr).partition_head.lock();
+                if let Some(head) = *partition_head_lock {
+                    *partition_head_lock = (*head.as_ptr()).payload.next;
+                    return head;
+                }
+                partition_head_lock
+            };
+
+            // Steal a list into the partition head.
+            let list = 'steal: loop {
+                let mut map = (*ptr).partitions_bm.load(Acquire);
+                debug_assert!(map != 0, "Bitmap must be >0 while holding lock");
+
+                while map != 0 {
+                    let index = map.trailing_zeros() as usize;
+                    let mask = 1u32 << index;
+                    map &= !mask;
+
+                    if let Some(mut guard) = (*ptr).partitions[index].try_lock() {
+                        let head = guard.take();
+                        (*ptr).partitions_bm.fetch_and(!mask, Release);
+                        if let Some(list) = head {
+                            break 'steal list;
+                        }
+                    }
+                }
+            };
+
+            // Keep the first slot for this thread and put the next one back in the partition head.
+            *partition_head_lock = (*list.as_ptr()).payload.next;
+            list
         }
     }
 
@@ -744,7 +1087,7 @@ impl<T> SegmentHeader<T> {
     /// `link` and the returned pointer must be in bounds of the same allocation.
     #[inline]
     unsafe fn from_link(link: NonNull<Link>) -> NonNull<Self> {
-        let header_ptr = container_of!(link.as_ptr(), Self, list_link);
+        let header_ptr = container_of!(link.as_ptr(), Self, link);
         unsafe { NonNull::new_unchecked(header_ptr) }
     }
 
@@ -756,7 +1099,7 @@ impl<T> SegmentHeader<T> {
     #[inline]
     unsafe fn link_ptr(header: NonNull<Self>) -> NonNull<Link> {
         unsafe {
-            let header_link = &raw mut (*header.as_ptr()).list_link;
+            let header_link = &raw mut (*header.as_ptr()).link;
             NonNull::new_unchecked(header_link)
         }
     }
@@ -768,21 +1111,22 @@ impl<T> SegmentHeader<T> {
     ///
     /// `header` must be valid to dereference.
     #[inline]
-    unsafe fn lock_reserve(header: NonNull<Self>) {
-        let header_ptr = header.as_ptr();
+    unsafe fn lock_reserve(seg: NonNull<Self>) {
+        let seg_ptr = seg.as_ptr();
         unsafe {
-            let mut segment_lock = (*header_ptr).reserved.lock();
+            let mut segment_lock = (*seg_ptr).reserved.lock();
 
             // This path assumes the slot has something available, otherwise the acquisition should
             // have been rejected.
-            debug_assert!(*segment_lock < (*header_ptr).cap);
+            let inner_ptr = (*seg_ptr).pool_inner.as_ptr();
+            debug_assert!(*segment_lock < (*inner_ptr).seg_cap);
 
             *segment_lock += 1;
-            if *segment_lock == (*header_ptr).cap {
+            if *segment_lock == (*inner_ptr).seg_cap {
                 // This reservation exhausted the segment, move it to full.
-                let inner_ptr = (*header_ptr).pool_inner.as_ptr();
+                let inner_ptr = (*seg_ptr).pool_inner.as_ptr();
                 let mut lists_lock = (*inner_ptr).lists.lock();
-                lists_lock.move_partial_to_full(header);
+                lists_lock.move_partial_to_full(seg);
             }
         }
     }
@@ -793,11 +1137,11 @@ impl<T> SegmentHeader<T> {
     ///
     /// `header` and `slot` must be valid to dereference, and `slot` must be allocated from `header`.
     #[inline]
-    unsafe fn lock_dealloc_slot(header: NonNull<Self>, slot: NonNull<Slot<T>>) {
+    unsafe fn lock_dealloc_slot(header: NonNull<Self>, slot: NonNull<Slot<T, P>>) {
         // SAFETY: `inner_ptr` is valid to dereference, it lives as long as the pool.
         unsafe {
             let inner_ptr = (*header.as_ptr()).pool_inner.as_ptr();
-            let _dealloc_guard = (*inner_ptr).stats.value.is_deallocating();
+            let _dealloc_guard = (*inner_ptr).is_deallocating();
 
             Self::lock_push_partition(header, slot);
             Self::lock_release_unreserve(header);
@@ -812,7 +1156,7 @@ impl<T> SegmentHeader<T> {
     ///
     /// `header` and `slot` must be valid to dereference, and `slot` must be allocated from `header`.
     #[inline]
-    unsafe fn lock_push_partition(header: NonNull<Self>, slot: NonNull<Slot<T>>) {
+    unsafe fn lock_push_partition(header: NonNull<Self>, slot: NonNull<Slot<T, P>>) {
         let ptr = header.as_ptr();
         unsafe {
             let index = Self::natural_index(header, slot);
@@ -821,13 +1165,13 @@ impl<T> SegmentHeader<T> {
             let (mut lock, index) = (0..num_partitions)
                 .find_map(|offset| {
                     let index = (index + offset) % (*ptr).partitions.len();
-                    (*ptr).partitions[index].value.try_lock().map(|lock| (lock, index))
+                    (*ptr).partitions[index].try_lock().map(|lock| (lock, index))
                 })
-                .unwrap_or_else(|| ((*ptr).partitions[index].value.lock(), index));
+                .unwrap_or_else(|| ((*ptr).partitions[index].lock(), index));
 
             (*slot.as_ptr()).payload.next = *lock;
             *lock = Some(slot);
-            (*ptr).partitions_bm.value.fetch_or(1u32 << index, Release);
+            (*ptr).partitions_bm.fetch_or(1u32 << index, Release);
         }
     }
 
@@ -837,33 +1181,46 @@ impl<T> SegmentHeader<T> {
     ///
     /// `header` must be valid to dereference.
     #[inline]
-    unsafe fn lock_release_unreserve(header: NonNull<Self>) {
-        let ptr = header.as_ptr();
+    unsafe fn lock_release_unreserve(seg: NonNull<Self>) {
+        let seg_ptr = seg.as_ptr();
         // SAFETY: `header_ptr` is valid to dereference, so it is okay to grab `inner_ptr` and
         // dereference that too, because `PoolInner` lives as long as the pool.
         unsafe {
-            let inner_ptr = (*ptr).pool_inner.as_ptr();
-            let mut segment_lock = (*ptr).reserved.lock();
+            let inner_ptr = (*seg_ptr).pool_inner.as_ptr();
+            let mut segment_lock = (*seg_ptr).reserved.lock();
 
             debug_assert!(*segment_lock > 0);
 
             // If the segment is no longer full, move it off the full list.
             *segment_lock -= 1;
-            if *segment_lock == (*ptr).cap - 1 {
+            if *segment_lock == (*inner_ptr).seg_cap - 1 {
                 let mut lists_lock = (*inner_ptr).lists.lock();
-                lists_lock.move_full_to_partial_tail(header);
+                lists_lock.move_full_to_partial_tail(seg);
             }
 
             // Reference release and opportunistic freeze attempt.
-            if (*ptr).rc.value.fetch_sub(1, Release) == 1
-                && (*ptr).rc.value.compare_exchange(0, Self::FROZEN, Acquire, Relaxed).is_ok()
+            if (*seg_ptr).rc.fetch_sub(1, Release) == 1
+                && (*seg_ptr).rc.compare_exchange(0, Self::FROZEN, Acquire, Relaxed).is_ok()
             {
                 let mut lists_lock = (*inner_ptr).lists.lock();
 
                 // Frozen list requires no aliasing on its segments. Move the segment over and
                 // release the lists lock when all reads/writes to the segment are done.
                 drop(segment_lock);
-                lists_lock.move_partial_to_frozen(header);
+
+                if lists_lock.num_segments > lists_lock.min_segments {
+                    // Pool is over capacity, this segment can just be deallocated.
+                    lists_lock.num_segments -= 1;
+                    Link::unlink(Self::link_ptr(seg));
+                    drop(lists_lock);
+
+                    dealloc(seg.as_ptr().cast(), (*inner_ptr).seg_layout);
+                    (*inner_ptr).allocated_bytes.fetch_sub((*inner_ptr).seg_layout.size(), Relaxed);
+                    return;
+                }
+
+                // Freeze it.
+                lists_lock.move_partial_to_frozen(seg);
             }
         }
     }
@@ -875,7 +1232,7 @@ impl<T> SegmentHeader<T> {
     ///
     /// `header` and `slot` must be valid to dereference, and `slot` must be allocated from `header`.
     #[inline]
-    unsafe fn natural_index(header: NonNull<Self>, slot: NonNull<Slot<T>>) -> usize {
+    unsafe fn natural_index(header: NonNull<Self>, slot: NonNull<Slot<T, P>>) -> usize {
         let header_ptr = header.as_ptr();
         let start_byte = header_ptr as *const _ as *const u8;
         let header_size = size_of::<Self>();
@@ -906,188 +1263,34 @@ impl<T> SegmentHeader<T> {
             #[rustfmt::skip]
             debug_assert_eq!(reserved_ptr, 0, "Expected segment to be unreserved, has {} reservations", reserved_ptr);
 
-            *(*header_ptr).partition_head.value.data_ptr() = None;
+            *(*header_ptr).partition_head.data_ptr() = None;
             let partitions_ptr = (*header_ptr).partitions.as_ptr();
             for i in 0..(*header_ptr).partitions.len() {
                 let n_ptr = partitions_ptr.add(i);
-                (*n_ptr).value.data_ptr().write(None);
+                (*n_ptr).data_ptr().write(None);
             }
-            (*header_ptr).bump_index.value.store(0, Relaxed);
-            (*header_ptr).partitions_bm.value.store(0, Release);
+            (*header_ptr).bump_index.store(0, Relaxed);
+            (*header_ptr).partitions_bm.store(0, Release);
         }
     }
-} // impl SegmentHeader
+} // impl Segment
 
 /// Individual allocatable memory area within a segment.
-struct Slot<T> {
+struct Slot<T, P: Policy = Unique> {
+    /// Slot reference count for `Shared` pools. Zero-sized for `Unique` pools.
+    rc: P::Counter,
     /// Pointer to the parent segment header.
-    header: NonNull<SegmentHeader<T>>,
+    header: NonNull<Segment<T, P>>,
     /// User data.
-    payload: SlotPayload<T>,
+    payload: SlotPayload<T, P>,
 }
 
 /// Union storing active user data when in allocated, or a pointer to the next free slot when the
 /// slot is unallocated and linked to a segment.
-union SlotPayload<T> {
+union SlotPayload<T, P: Policy> {
     data: ManuallyDrop<T>,
-    next: Option<NonNull<Slot<T>>>,
+    next: Option<NonNull<Slot<T, P>>>,
 }
-
-#[repr(C)]
-struct PoolStats {
-    /// Number of allocation operations in progress.
-    in_flight_allocs: Pad<AtomicUsize>,
-    /// Number of deallocation operations in progress.
-    in_flight_deallocs: Pad<AtomicUsize>,
-    /// Total heap byte size of **all** pool allocations. Includes segment memory and any internal
-    /// structures such as `PoolInner`.
-    allocated_bytes: Pad<AtomicUsize>,
-}
-
-impl PoolStats {
-    /// Returns a new `PoolStats`.
-    fn new() -> Self {
-        PoolStats {
-            in_flight_allocs: Pad::new(0.into()),
-            in_flight_deallocs: Pad::new(0.into()),
-            allocated_bytes: Pad::new(0.into()),
-        }
-    }
-
-    /// Increments the allocating counter and returns a guard to decrement it on drop.
-    fn is_allocating<'a>(&'a self) -> AtomicIncrementGuard<'a> {
-        AtomicIncrementGuard::new(&self.in_flight_allocs.value)
-    }
-
-    /// Increments the deallocating counter and returns a guard to decrement it on drop.
-    fn is_deallocating<'a>(&'a self) -> AtomicIncrementGuard<'a> {
-        AtomicIncrementGuard::new(&self.in_flight_deallocs.value)
-    }
-}
-
-/// Memory region containing a `SegmentHeader` and slot array.
-#[repr(C)]
-struct Segment<T, const CAP: usize> {
-    header: SegmentHeader<T>,
-    slots: [UnsafeCell<Slot<T>>; CAP],
-}
-
-impl<T, const CAP: usize> Segment<T, CAP> {
-    /// Allocates a new segment on the heap. Header fields are initialized and each slot has a valid
-    /// header pointer. The slot payloads are None and must be set on allocation.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the global allocator fails to allocate memory.
-    ///
-    /// # Safety
-    ///
-    /// `inner` must be valid to dereference.
-    unsafe fn new_on_heap(inner: NonNull<PoolInner<T>>) -> NonNull<Self> {
-        let layout = Layout::new::<Self>();
-        // SAFETY: This block allocates some memory and initializes it.
-        // Remaining unsafety comes from pointer dereferences, but since this block allocates the
-        // memory and checks it, it should be safe.
-        unsafe {
-            let header_ptr: *mut SegmentHeader<T> = alloc(layout).cast();
-            if header_ptr.is_null() {
-                handle_alloc_error(layout);
-            }
-
-            header_ptr.write(SegmentHeader::new(inner, CAP));
-
-            let segment_ptr: *mut Segment<T, CAP> = header_ptr.cast();
-            let slots_ptr = &raw mut (*segment_ptr).slots;
-            let first_slot_ptr: *mut UnsafeCell<Slot<T>> = slots_ptr.cast();
-
-            // The array might be very big, so initialize on the heap.
-            let header_nn = NonNull::new_unchecked(header_ptr);
-            for i in 0..CAP {
-                let slot_ptr: *mut Slot<T> = first_slot_ptr.add(i).cast();
-                (&raw mut (*slot_ptr).header).write(header_nn);
-                (&raw mut (*slot_ptr).payload.next).write(None);
-            }
-            header_nn.cast()
-        }
-    }
-
-    /// Allocates a reserved slot from the segment.
-    ///
-    /// # Safety
-    ///
-    /// `seg` must be valid to dereference.
-    #[inline]
-    fn alloc_reserved(seg: NonNull<Self>, value: T) -> NonNull<Slot<T>> {
-        let ptr = seg.as_ptr();
-        // SAFETY: `seg_ptr` is valid to dereference.
-        // Segment memory is never deallocated while threads hold acquired references.
-        unsafe {
-            debug_assert!((*ptr).header.rc.value.load(Acquire) > 0);
-
-            let bump_index = (*ptr).header.bump_index.value.fetch_add(1, Acquire);
-            debug_assert_ne!(bump_index, u64::MAX);
-
-            let slot = if bump_index < (CAP as u64) {
-                let slot = (*ptr).slots[bump_index as usize].get();
-                debug_assert!(!slot.is_null());
-                // It is okay to make a `NonNull` here because the pointer is definitely non-null,
-                // see safety comment above.
-                NonNull::new_unchecked(slot)
-            } else {
-                Self::alloc_reserved_from_partition(seg)
-            };
-
-            (*slot.as_ptr()).payload.data = ManuallyDrop::new(value);
-            slot
-        }
-    }
-
-    /// Allocates a reserved slot from segment partitions.
-    ///
-    /// # Safety
-    ///
-    /// `seg` must be valid to dereference.
-    #[inline]
-    unsafe fn alloc_reserved_from_partition(seg: NonNull<Self>) -> NonNull<Slot<T>> {
-        let ptr = seg.as_ptr();
-        // SAFETY: `seg_ptr` is a valid pointer to allocated and initialized memory.
-        // Segment memory is never deallocated while threads hold acquired references.
-        unsafe {
-            let mut partition_head_lock = {
-                let mut partition_head_lock = (*ptr).header.partition_head.value.lock();
-                if let Some(head) = *partition_head_lock {
-                    *partition_head_lock = (*head.as_ptr()).payload.next;
-                    return head;
-                }
-                partition_head_lock
-            };
-
-            // Steal a list into the partition head.
-            let list = 'steal: loop {
-                let mut map = (*ptr).header.partitions_bm.value.load(Acquire);
-                debug_assert!(map != 0, "Bitmap must be >0 while holding lock");
-
-                while map != 0 {
-                    let index = map.trailing_zeros() as usize;
-                    let mask = 1u32 << index;
-                    map &= !mask;
-
-                    if let Some(mut guard) = (*ptr).header.partitions[index].value.try_lock() {
-                        let head = guard.take();
-                        (*ptr).header.partitions_bm.value.fetch_and(!mask, Release);
-                        if let Some(list) = head {
-                            break 'steal list;
-                        }
-                    }
-                }
-            };
-
-            // Keep the first slot for this thread and put the next one back in the partition head.
-            *partition_head_lock = (*list.as_ptr()).payload.next;
-            list
-        }
-    }
-} // impl Segment
 
 #[inline(always)]
 fn snooze() {
@@ -1096,58 +1299,126 @@ fn snooze() {
 
 #[cfg(test)]
 mod pool_tests {
+    use std::sync::Arc;
+    use std::thread::{scope, spawn};
+
     use super::*;
+
+    struct DropCounter {
+        drops: Arc<AtomicUsize>,
+        value: u32,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Relaxed);
+        }
+    }
 
     #[test]
     #[rustfmt::skip]
     fn test_pool_segment_lifecycle() {
-        let pool = ArrayPool::<u32, 4>::new(2);
+        let opts = ArrayPoolOpts{
+            min_segments: 2,
+            ..Default::default()
+        };
+        let pool = ArrayPool::<u32>::new(opts);
+
         unsafe {
             let lists_ptr = (*pool.inner.as_ptr()).lists.data_ptr();
-
-            // Returns the number of items in `list`.
-            let count_list = |list: NonNull<Link>| -> usize {
-                let mut count = 0;
-
-                let ptr = list.as_ptr();
-                let mut curr = *(*ptr).next.get();
-                while curr != list {
-                    count += 1;
-                    curr = *(*curr.as_ptr()).next.get();
-                }
-
-                count
-            };
 
             assert_eq!(count_list((*lists_ptr).partial), 2, "Expected 2 segments in partial");
             assert_eq!(count_list((*lists_ptr).full), 0, "Expected empty full list");
             assert_eq!(count_list((*lists_ptr).frozen), 0, "Expected empty frozen list");
 
-            // The pool started with 2 segments and cap of 4, so 8 total slots.
-            // Allocating 12 items means the pool will need to grow once, and then all 3
-            // segments should be in the full list.
+            // Allocate all slots from the first two segments + 1 to trigger growth.
             let mut orcs = Vec::new();
-            for i in 0..12 {
+            for i in 0..pool.seg_cap * 2 + 1 {
                 let slot = pool.alloc(i as u32);
                 orcs.push(slot);
             }
 
-            assert_eq!(count_list((*lists_ptr).partial), 0, "Expected empty partial list after allocating");
-            assert_eq!(count_list((*lists_ptr).full), 3, "Expected 3 segments in full list after allocating");
+            assert_eq!(count_list((*lists_ptr).partial), 1, "Expected 1 partial segment after growth");
+            assert_eq!(count_list((*lists_ptr).full), 2, "Expected 2 full segments after growth");
+            assert_eq!(count_list((*lists_ptr).frozen), 0, "Expected empty frozen list");
+
+            // Fill remaining slots, now all three should be full.
+            for i in (2 * pool.seg_cap + 1)..(3 * pool.seg_cap) {
+                orcs.push(pool.alloc(i as u32));
+            }
+
+            // The pool is lazy so won't allocate another segment just yet.
+            assert_eq!(count_list((*lists_ptr).partial), 0, "Expected empty partial list after filling");
+            assert_eq!(count_list((*lists_ptr).full), 3, "Expected 3 segments in full list after filling");
 
             drop(orcs);
 
             assert_eq!(count_list((*lists_ptr).partial), 0, "Expected empty partial list after deallocating");
             assert_eq!(count_list((*lists_ptr).full), 0, "Expected empty full list after deallocating");
-            assert_eq!(count_list((*lists_ptr).frozen), 3, "Expected 3 segments in frozen after deallocating");
+            // One gets deallocated right away, because the pool requests 2 min warm segments.
+            assert_eq!(count_list((*lists_ptr).frozen), 2, "Expected 2 segments in frozen after deallocating");
 
             // The partial list is empty, but the frozen list still contains some segments.
             // Allocating again should recycle a frozen segment instead of growing.
             let _orc = pool.alloc(999);
 
             assert_eq!(count_list((*lists_ptr).partial), 1, "Expected a segment to be recycled from frozen");
-            assert_eq!(count_list((*lists_ptr).frozen), 2, "Expected a segment to be popped from frozen");
+            assert_eq!(count_list((*lists_ptr).frozen), 1, "Expected a segment to be popped from frozen");
         }
+    }
+
+    #[test]
+    fn test_shared_pool() {
+        let opts = ArrayPoolOpts { min_segments: 1, ..Default::default() };
+        let pool = SharedArrayPool::<DropCounter>::new(opts);
+        let cap = pool.seg_cap;
+        let num_drops = Arc::new(AtomicUsize::new(0));
+
+        let lists_ptr = unsafe { (*pool.inner.as_ptr()).lists.data_ptr() };
+
+        // Allocating all `cap` slots should move the single segment to full.
+        let mut primaries = Vec::with_capacity(cap);
+        for i in 0..cap {
+            primaries
+                .push(pool.alloc(DropCounter { drops: Arc::clone(&num_drops), value: i as u32 }));
+        }
+
+        assert_eq!(count_list(unsafe { (*lists_ptr).full }), 1);
+        assert_eq!(count_list(unsafe { (*lists_ptr).frozen }), 0);
+
+        // Cloning the allocated Orcs across some threads should not cause anything to be dropped.
+        scope(|s| {
+            let orc1 = primaries[0].clone();
+            let orc2 = primaries[0].clone();
+
+            s.spawn(move || {
+                assert_eq!(orc1.value, 0);
+                drop(orc1);
+            });
+            s.spawn(move || {
+                assert_eq!(orc2.value, 0);
+                drop(orc2);
+            });
+        });
+        assert_eq!(num_drops.load(Relaxed), 0);
+        assert_eq!(count_list(unsafe { (*lists_ptr).full }), 1);
+        assert_eq!(count_list(unsafe { (*lists_ptr).frozen }), 0);
+
+        // Drop the primary handles which should cause the segment to migrate to frozen.
+        drop(primaries);
+        assert_eq!(num_drops.load(Relaxed), cap);
+        assert_eq!(count_list(unsafe { (*lists_ptr).full }), 0);
+        assert_eq!(count_list(unsafe { (*lists_ptr).frozen }), 1);
+
+        // Now reuse a slot and make sure it has `rc` set back to 1.
+        let reused = pool.alloc(DropCounter { drops: Arc::clone(&num_drops), value: 100 });
+        let reused_clone = reused.clone();
+        assert_eq!(reused.value, 100);
+        assert_eq!(reused_clone.value, 100);
+        drop(reused);
+        assert_eq!(num_drops.load(Relaxed), cap, "Clone must still hold the slot reference");
+        drop(reused_clone);
+        assert_eq!(num_drops.load(Relaxed), cap + 1, "Dropping clone must return the slot");
     }
 
     #[test]

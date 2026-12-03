@@ -5,6 +5,7 @@ edition = "2024"
 build = false
 
 [dependencies]
+libc = "0.2.191"
 
 [build-dependencies]
 bindgen = "=0.72.1"
@@ -12,4 +13,5 @@ cc = "=1.2.67"
 
 [[bench]]
 name = "array_pool"
+path = "benches/array_pool/main.rs"
 harness = false
